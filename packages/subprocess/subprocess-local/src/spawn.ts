@@ -10,7 +10,7 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import type { Readable } from 'node:stream'
 import { randomBytes } from 'node:crypto'
-import { closeSync, mkdtempSync, openSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, mkdirSync, mkdtempSync, openSync, unlinkSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleepMs } from 'node:timers/promises'
@@ -159,6 +159,11 @@ export class OutputCollector {
       return
     }
     if (this.spillFd === undefined) {
+      // The spill dir lives under the OS temp dir and may be reaped by a temp
+      // cleaner between privateSpillDir() creation and this first overflow
+      // (or the cached dir vanished after a host restart). Recreate it loudly
+      // before openSync so a missing dir never becomes an ENOENT crash.
+      mkdirSync(this.spillDir, { recursive: true })
       // Random suffix + O_EXCL + no-follow-equivalent ('wx' fails on any
       // existing path, symlink or not) + owner-only mode: defeats spill-path
       // prediction and symlink planting in shared tmp dirs.
