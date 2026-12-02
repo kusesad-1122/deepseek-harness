@@ -1,0 +1,159 @@
+name: Build Desktop · macOS · Intel (Unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch or tag to build (default: master)'
+        type: string
+        default: master
+        required: true
+      publish_release:
+        description: 'Create or update a GitHub Release with the built DMG'
+        type: boolean
+        default: true
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-desktop-mac-intel-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  build:
+    name: Build macOS Intel DMG
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Reclaim unused disk space
+        run: |
+          df -h /
+          sudo -n rm -rf \
+            /usr/local/lib/android \
+            /Users/runner/Library/Android \
+            /usr/local/share/dotnet \
+            /Users/runner/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            2>/dev/null || true
+          df -h /
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+          ref: ${{ inputs.source_ref }}
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
+          cache: pnpm
+
+      - name: Install locked dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if pnpm install --frozen-lockfile; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+          exit 1
+
+      - name: Check packaging toolchain and config
+        run: pnpm run package:desktop:mac:x64:unsigned -- --check
+
+      - name: Build unsigned macOS Intel DMG
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Locate DMG artifact
+        id: artifact
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          DMG_PATH="apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts/deepseek-harness-${VERSION}-mac-x64-unsigned.dmg"
+          if [[ ! -f "$DMG_PATH" ]]; then
+            echo "::error::Expected DMG not found at $DMG_PATH"
+            ls -la apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts/ || true
+            exit 1
+          fi
+          ls -lh "$DMG_PATH"
+          {
+            echo "version=$VERSION"
+            echo "commit_sha=$COMMIT_SHA"
+            echo "commit_short=$COMMIT_SHORT"
+            echo "dmg_path=$DMG_PATH"
+            echo "dmg_name=$(basename "$DMG_PATH")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload DMG workflow artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ steps.artifact.outputs.dmg_name }}
+          path: ${{ steps.artifact.outputs.dmg_path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Create or update GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.artifact.outputs.version }}
+          COMMIT_SHA: ${{ steps.artifact.outputs.commit_sha }}
+          COMMIT_SHORT: ${{ steps.artifact.outputs.commit_short }}
+          DMG_PATH: ${{ steps.artifact.outputs.dmg_path }}
+        run: |
+          set -euo pipefail
+          TAG="desktop-v${VERSION}-mac-x64"
+          NOTES_FILE="${{ runner.temp }}/release-notes.md"
+          printf '%s\n' \
+            "Unsigned macOS Intel (\`x86_64\`) build of **DeepSeek Harness** \`v${VERSION}\` (commit \`${COMMIT_SHORT}\`), built via GitHub Actions on \`macos-15-intel\`." \
+            "" \
+            "### Installation Note (Unsigned Build)" \
+            "This DMG uses ad-hoc signing without an Apple Developer ID certificate or notarization. If macOS Gatekeeper blocks opening it after dragging to \`/Applications\`, run:" \
+            "\`\`\`sh" \
+            "xattr -dr com.apple.quarantine \"/Applications/DeepSeek Harness.app\"" \
+            "\`\`\`" \
+            > "$NOTES_FILE"
+
+          PRERELEASE_FLAG=()
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" --clobber
+            gh release edit "$TAG" --title "DeepSeek Harness ${VERSION} (macOS Intel)" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "$DMG_PATH" \
+              --target "$COMMIT_SHA" \
+              --title "DeepSeek Harness ${VERSION} (macOS Intel)" \
+              --notes-file "$NOTES_FILE" \
+              "${PRERELEASE_FLAG[@]}"
+          fi
+
+      - name: Upload packaging diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: macos-x64-unsigned-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 14
